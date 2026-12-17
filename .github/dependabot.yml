@@ -34,6 +34,10 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      # Keep Node on the supported major used by CI.
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
     open-pull-requests-limit: 3
     groups:
       docker-minor-and-patch:

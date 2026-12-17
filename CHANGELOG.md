@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-17
+
+### Fixed
+
+- Reject noncanonical session cookie encodings and make signature validation tests deterministic.
+
+### Changed
+
+- Update SQLite, Svelte, Vite and related web dependencies.
+- Build with Go 1.27.4 in CI, release binaries and Docker.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
