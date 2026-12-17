@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -142,13 +143,18 @@ func album(t *testing.T, music string) map[string][]byte {
 // pair starts a sharer with the test album and a fetcher.
 func pair(t *testing.T, ctx context.Context, fetcherCfg func(*config.Config)) (sharer, fetcher *instance, originals map[string][]byte) {
 	t.Helper()
+	return pairWithAlbum(t, ctx, fetcherCfg, album)
+}
+
+func pairWithAlbum(t *testing.T, ctx context.Context, fetcherCfg func(*config.Config), populate func(*testing.T, string) map[string][]byte) (sharer, fetcher *instance, originals map[string][]byte) {
+	t.Helper()
 	ts, err := testserver.Start()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ts.Close() })
 	music := t.TempDir()
-	originals = album(t, music)
+	originals = populate(t, music)
 	sharer = start(t, ctx, ts.Addr(), "sharer", func(c *config.Config) {
 		c.Shares = []string{"Music=" + music}
 	})
@@ -156,7 +162,7 @@ func pair(t *testing.T, ctx context.Context, fetcherCfg func(*config.Config)) (s
 	eventually(t, "the sharer's index", 10*time.Second, func() bool {
 		var r struct{ Stats struct{ Files int } }
 		sharer.call("GET", "/api/v1/shares", nil, &r)
-		return r.Stats.Files == 3
+		return r.Stats.Files == len(originals)
 	})
 	eventually(t, "both on the server", 5*time.Second, func() bool { return ts.Online("sharer") && ts.Online("fetcher") })
 	return sharer, fetcher, originals
@@ -343,7 +349,7 @@ func TestSlskdCompat(t *testing.T) {
 	}
 }
 
-func compatVersionForTest() string { return "0.24.0" }
+func compatVersionForTest() string { return "0.26.0" }
 
 // TestTubifarryCompat walks through what Lidarr's Tubifarry plugin does:
 // read the options, queue an album as a batch into a folder it names,
@@ -690,5 +696,129 @@ func TestURLBase(t *testing.T) {
 	}
 	if code, body := get("/slskd/metrics"); code != 200 || !strings.Contains(body, "slskdpp_server_connected 1") {
 		t.Errorf("metrics: %d\n%s", code, body)
+	}
+}
+
+// TestLidarrPluginCompat exercises the standalone plugin's search, batch,
+// polling and cleanup requests against a real pair of local peers.
+func TestLidarrPluginCompat(t *testing.T) {
+	t.Run("single disc", func(t *testing.T) { testLidarrGrab(t, album) })
+	t.Run("two discs with identical filenames", func(t *testing.T) { testLidarrGrab(t, multiDiscAlbum) })
+}
+
+func multiDiscAlbum(t *testing.T, music string) map[string][]byte {
+	t.Helper()
+	originals := make(map[string][]byte)
+	for i, disc := range []string{"CD1", "CD2"} {
+		dir := filepath.Join(music, "Artist", "Testalbum", disc)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		for j, name := range []string{"01.flac", "02.flac"} {
+			data := flac(uint64(60+2*i+j), 300000+j)
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			originals[filepath.Join(disc, name)] = data
+		}
+	}
+	return originals
+}
+
+func testLidarrGrab(t *testing.T, populate func(*testing.T, string) map[string][]byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, client, originals := pairWithAlbum(t, ctx, func(c *config.Config) {
+		c.Web.APIKeys = nil
+		c.Web.IntegrationKeys = []string{apiKey}
+		c.Web.RemoteFileManagement = true
+	}, populate)
+	const searches = "/api/v0/searches/"
+	const downloads = "/api/v0/transfers/downloads/"
+	var search struct {
+		ID        string
+		Responses []struct {
+			Username string
+			Files    []map[string]any
+		}
+	}
+	if code := client.call("POST", searches, map[string]any{"searchText": "artist testalbum"}, &search); code != 200 || search.ID == "" {
+		t.Fatalf("search: %d", code)
+	}
+	eventually(t, "Lidarr search results", 10*time.Second, func() bool {
+		client.call("GET", searches+search.ID+"/?includeResponses=true", nil, &search)
+		return len(search.Responses) == 1 && len(search.Responses[0].Files) == len(originals)
+	})
+	peer := search.Responses[0]
+
+	// The plugin submits a separate batch per remote parent under one attempt.
+	discs := map[string][]map[string]any{}
+	for _, file := range peer.Files {
+		name := strings.ReplaceAll(file["filename"].(string), "\\", "/")
+		rel, ok := strings.CutPrefix(name, "Music/Artist/Testalbum/")
+		if !ok {
+			t.Fatalf("unexpected path %q", name)
+		}
+		disc := filepath.Dir(rel)
+		discs[disc] = append(discs[disc], file)
+	}
+	seen := map[string]bool{}
+	for _, attempt := range []string{"album.first", "album.repeat"} {
+		root := "lidarr/" + attempt
+		folder := root + "/Artist - Testalbum"
+		var ids []string
+		for disc, files := range discs {
+			dest := filepath.ToSlash(filepath.Join(folder, disc))
+			body := map[string]any{"searchId": search.ID, "username": peer.Username, "files": files,
+				"options": map[string]string{"destination": dest, "externalId": attempt}}
+			var result struct{ Batch struct{ ID string } }
+			if code := client.call("POST", downloads+"batches/", body, &result); code != 201 || result.Batch.ID == "" || seen[result.Batch.ID] {
+				t.Fatalf("enqueue: %d %+v", code, result)
+			}
+			seen[result.Batch.ID] = true
+			var batch struct {
+				SearchID  string
+				Options   struct{ Destination, ExternalID string }
+				Transfers []struct{ ID, State string }
+			}
+			eventually(t, "Lidarr batch completion", 20*time.Second, func() bool {
+				if client.call("GET", downloads+"batches/"+result.Batch.ID+"/", nil, &batch) != 200 || len(batch.Transfers) != len(files) {
+					return false
+				}
+				for _, f := range batch.Transfers {
+					if f.State != "Completed, Succeeded" {
+						return false
+					}
+				}
+				return true
+			})
+			if batch.SearchID != search.ID || batch.Options.ExternalID != attempt || batch.Options.Destination != dest {
+				t.Fatalf("wrong batch metadata: %+v", batch)
+			}
+			for _, f := range batch.Transfers {
+				if f.ID == "" || seen[f.ID] {
+					t.Fatalf("invalid or reused id %q", f.ID)
+				}
+				seen[f.ID] = true
+				ids = append(ids, f.ID)
+			}
+		}
+		for name, want := range originals {
+			if got, err := os.ReadFile(filepath.Join(client.dir, "downloads", folder, name)); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("bad file %s: %v", name, err)
+			}
+		}
+		for _, id := range ids {
+			if code := client.call("DELETE", downloads+peer.Username+"/"+id+"/?remove=true", nil, nil); code != 204 {
+				t.Fatalf("remove transfer: %d", code)
+			}
+		}
+		path := base64.StdEncoding.EncodeToString([]byte(root))
+		if code := client.call("DELETE", "/api/v0/files/downloads/directories/"+path+"/", nil, nil); code != 204 {
+			t.Fatalf("cleanup: %d", code)
+		}
+		if _, err := os.Stat(filepath.Join(client.dir, "downloads", root)); !os.IsNotExist(err) {
+			t.Fatalf("album folder remains: %v", err)
+		}
 	}
 }

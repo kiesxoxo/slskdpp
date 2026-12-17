@@ -1,0 +1,56 @@
+diff --git a/src/Lidarr.Plugin.Slskd/Download/Clients/Slskd/SlskdProxy.cs b/src/Lidarr.Plugin.Slskd/Download/Clients/Slskd/SlskdProxy.cs
+index 4b58941..f0f4278 100644
+--- a/src/Lidarr.Plugin.Slskd/Download/Clients/Slskd/SlskdProxy.cs
++++ b/src/Lidarr.Plugin.Slskd/Download/Clients/Slskd/SlskdProxy.cs
+@@ -319,9 +319,24 @@ public string Download(string searchId, string username, string downloadPath, st
+                 ? FileProcessingUtils.GetParentPath(downloadPath)
+                 : downloadPath;
+ 
+-            EnqueueBatches(searchId, username, albumPath, audioFiles, identifier, albumTitle, settings);
++            // Lidarr retains imported history by download ID. A new attempt needs
++            // a new ID, shared by every disc and recoverable from the destination.
++            // Reuse a live attempt without re-enqueueing its already finished discs.
++            var names = audioFiles.Select(f => f.FileName).ToHashSet(StringComparer.Ordinal);
++            foreach (var file in GetInFlightTransfers(username, settings))
++            {
++                if (names.Contains(file.FileName) &&
++                    TryResolveDownloadId(file.BatchId, settings, out var active) &&
++                    ReleaseIdentifier.IsAttempt(identifier, active))
++                {
++                    return active;
++                }
++            }
++
++            var attempt = ReleaseIdentifier.NewAttempt(identifier);
++            EnqueueBatches(searchId, username, albumPath, audioFiles, attempt, albumTitle, settings);
+ 
+-            return identifier;
++            return attempt;
+         }
+ 
+         public void RemoveFromQueue(string downloadId, bool deleteData, SlskdSettings settings)
+diff --git a/src/Lidarr.Plugin.Slskd/Helpers/ReleaseIdentifier.cs b/src/Lidarr.Plugin.Slskd/Helpers/ReleaseIdentifier.cs
+index 837e940..d1211b9 100644
+--- a/src/Lidarr.Plugin.Slskd/Helpers/ReleaseIdentifier.cs
++++ b/src/Lidarr.Plugin.Slskd/Helpers/ReleaseIdentifier.cs
+@@ -35,12 +35,18 @@ public static class ReleaseIdentifier
+     /// that prefix is what makes a folder sitting in slskd legible: it names which side created it.
+     /// Both parts stay readable, so a download directory can be traced back to its grab by eye.
+     ///
+-    /// Derived rather than drawn at random so that re-grabbing the same folder for the same album
+-    /// settles on the batch and destination already in flight instead of starting a second copy.
++    /// This stable key groups attempts. Only a live transfer may reuse an ID.
+     /// </summary>
+     public static string ForDownload(string releaseIdentifier, int albumId) =>
+         $"{releaseIdentifier}_{albumId.ToString(CultureInfo.InvariantCulture)}";
+ 
++    public static string NewAttempt(string key) => $"{key}.{Guid.NewGuid():N}";
++
++    // Also recognize active downloads created before the upgrade.
++    public static bool IsAttempt(string key, string id) =>
++        id == key || (id != null && id.StartsWith(key + ".", StringComparison.Ordinal) &&
++                      Guid.TryParseExact(id[(key.Length + 1)..], "N", out _));
++
+     private static string Compute(params string[] parts)
+     {
+         var hash = SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(Separator, parts)));

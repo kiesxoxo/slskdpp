@@ -54,6 +54,8 @@ type Directories struct {
 type Transfers struct {
 	// MaxAttempts is how often a source is tried before another is sought.
 	MaxAttempts int `yaml:"max_attempts"`
+	// QueueTimeoutMinutes limits silence from a remote queue. Zero disables it.
+	QueueTimeoutMinutes int `yaml:"queue_timeout_minutes"`
 	// MaxSources caps how many users a file is tried from.
 	MaxSources int `yaml:"max_sources"`
 	// Speed limits in KiB/s; 0 means unlimited.
@@ -92,7 +94,8 @@ type Web struct {
 	URLBase string `yaml:"url_base"`
 	// APIKeys are accepted in X-API-Key or Authorization: Bearer headers,
 	// besides keys created in the web UI.
-	APIKeys []string `yaml:"api_keys"`
+	APIKeys         []string `yaml:"api_keys"`
+	IntegrationKeys []string `yaml:"integration_keys"`
 	// TrustedProxies are reverse proxies (IPs or CIDR ranges) whose
 	// X-Forwarded-For header names the real client. Loopback is trusted
 	// when this is empty.
@@ -124,7 +127,7 @@ func Default() Config {
 			ListenPort: 2234,
 		},
 		Directories: Directories{Data: "data"},
-		Transfers:   Transfers{MaxAttempts: 5, MaxSources: 3, UploadSlots: 2, MaxQueuedPerUser: 500},
+		Transfers:   Transfers{QueueTimeoutMinutes: 60, MaxAttempts: 5, MaxSources: 3, UploadSlots: 2, MaxQueuedPerUser: 500},
 		Web:         Web{Listen: ":5030", Username: "slskdpp"},
 		Metrics:     Metrics{Path: "/metrics"},
 		LogLevel:    "info",
@@ -198,6 +201,9 @@ func (cfg *Config) ApplyEnv() error {
 			*dst = v
 		}
 	}
+	if v := os.Getenv("SLSKDPP_INTEGRATION_KEY"); v != "" {
+		cfg.Web.IntegrationKeys = append(cfg.Web.IntegrationKeys, v)
+	}
 	if v, ok := os.LookupEnv("SLSKDPP_API_KEY"); ok && v != "" {
 		cfg.Web.APIKeys = append(cfg.Web.APIKeys, v)
 	}
@@ -248,6 +254,9 @@ func (c Config) Validate() error {
 	}
 	if c.Metrics.Enabled && (!strings.HasPrefix(c.Metrics.Path, "/") || strings.ContainsAny(c.Metrics.Path, "{}?# \t")) {
 		errs = append(errs, errors.New("metrics.path must start with /"))
+	}
+	if c.Transfers.QueueTimeoutMinutes < 0 || c.Transfers.QueueTimeoutMinutes > 525600 {
+		errs = append(errs, errors.New("transfers.queue_timeout_minutes must be 0-525600"))
 	}
 	if c.LogKeepDays < 0 {
 		errs = append(errs, errors.New("log_keep_days must not be negative"))

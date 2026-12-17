@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -166,7 +167,7 @@ func (a *API) v0Record(typ string, at time.Time, fields map[string]any) {
 }
 
 func (a *API) subscribeV0Events() *events.Sub {
-	return a.bus.Subscribe(256, func(e events.Event) bool {
+	return a.bus.SubscribeJournal(func(e events.Event) bool {
 		switch e.Type {
 		case events.TypeDownloadCompleted, events.TypeUploadCompleted, events.TypeServerState:
 			return true
@@ -179,43 +180,38 @@ func (a *API) subscribeV0Events() *events.Sub {
 // process runs.
 func (a *API) watchV0Events(sub *events.Sub) {
 	var connected *bool
-	for {
-		for e := range sub.C {
-			switch d := e.Data.(type) {
-			case events.DownloadCompleted:
-				a.v0Completed(d)
-			case events.UploadCompleted:
-				at := d.Upload.Completed
-				if at.IsZero() {
-					at = a.now()
-				}
-				a.v0Record(v0EventUploadFileComplete, at, map[string]any{
-					"localFilename":  d.Local,
-					"remoteFilename": d.Upload.Filename,
-					"transfer":       v0UploadFile(d.Upload, a.now()),
-				})
-			case events.ServerState:
-				// Report changes only; the first state seen is a change
-				// only if it is a connection.
-				if connected != nil && *connected == d.Connected || connected == nil && !d.Connected {
-					connected = &d.Connected
-					continue
-				}
+	for e := range sub.C {
+		switch d := e.Data.(type) {
+		case events.DownloadCompleted:
+			a.v0Completed(d)
+		case events.UploadCompleted:
+			at := d.Upload.Completed
+			if at.IsZero() {
+				at = a.now()
+			}
+			a.v0Record(v0EventUploadFileComplete, at, map[string]any{
+				"localFilename":  d.Local,
+				"remoteFilename": d.Upload.Filename,
+				"transfer":       v0UploadFile(d.Upload, a.now()),
+			})
+		case events.ServerState:
+			// Report changes only; the first state seen is a change
+			// only if it is a connection.
+			if connected != nil && *connected == d.Connected || connected == nil && !d.Connected {
 				connected = &d.Connected
-				if d.Connected {
-					a.v0Record(v0EventClientConnected, a.now(), map[string]any{})
-				} else {
-					msg := v0DisconnectedMessage
-					if m := a.v0DisconnectMsg.Swap(nil); m != nil {
-						msg = *m
-					}
-					a.v0Record(v0EventClientDisconnected, a.now(), map[string]any{"message": msg, "exception": nil})
+				continue
+			}
+			connected = &d.Connected
+			if d.Connected {
+				a.v0Record(v0EventClientConnected, a.now(), map[string]any{})
+			} else {
+				msg := v0DisconnectedMessage
+				if m := a.v0DisconnectMsg.Swap(nil); m != nil {
+					msg = *m
 				}
+				a.v0Record(v0EventClientDisconnected, a.now(), map[string]any{"message": msg, "exception": nil})
 			}
 		}
-		// Fell behind and was dropped: carry on with what comes next.
-		a.log.Warn("slskd event log fell behind; some events were not recorded")
-		sub = a.subscribeV0Events()
 	}
 }
 
@@ -223,7 +219,7 @@ func (a *API) watchV0Events(sub *events.Sub) {
 // DownloadDirectoryComplete one if the file was the last of its remote
 // directory from that user still to finish.
 func (a *API) v0Completed(dc events.DownloadCompleted) {
-	v := dc.Download
+	v := originalTransfer(dc.Download)
 	at := v.Completed
 	if at.IsZero() {
 		at = a.now()
@@ -236,7 +232,7 @@ func (a *API) v0Completed(dc events.DownloadCompleted) {
 
 	dir := remoteDir(v.Filename)
 	group := []transfers.View{v}
-	for _, o := range a.downloads.ListUser(v.Username) {
+	for _, o := range a.originalDownloads(v.Username) {
 		if o.ID != v.ID && remoteDir(o.Filename) == dir {
 			group = append(group, o)
 		}
@@ -347,6 +343,7 @@ func (a *API) v0RaiseEvent(w http.ResponseWriter, r *http.Request) {
 func (a *API) v0EnqueueBatch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID       string `json:"id"`
+		SearchID string `json:"searchId"`
 		Username string `json:"username"`
 		Files    []struct {
 			Filename string `json:"filename"`
@@ -371,6 +368,18 @@ func (a *API) v0EnqueueBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "id must be a GUID")
 		return
 	}
+	if req.SearchID != "" && !isUUID(req.SearchID) {
+		writeError(w, 400, "invalid searchId")
+		return
+	}
+	seen := map[string]bool{}
+	for _, f := range req.Files {
+		if seen[f.Filename] {
+			writeError(w, 400, "repeated filename")
+			return
+		}
+		seen[f.Filename] = true
+	}
 	dest, err := a.v0Destination(req.Options.Destination)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -389,7 +398,7 @@ func (a *API) v0EnqueueBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no files to download")
 		return
 	}
-	b := transfers.Batch{ID: id, ExternalID: req.Options.ExternalID, Destination: dest, Created: a.now()}
+	b := transfers.Batch{ID: id, SearchID: strings.ToLower(req.SearchID), ExternalID: req.Options.ExternalID, Destination: dest, Created: a.now()}
 	views, err := a.downloads.EnqueueWith(req.Username, files, transfers.EnqueueOptions{Batch: &b})
 	switch {
 	case errors.Is(err, transfers.ErrBatchExists):
@@ -400,16 +409,25 @@ func (a *API) v0EnqueueBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b.Username = req.Username
-	out := a.v0Batch(b)
-	enqueued := make([]map[string]any, len(views))
+	batch := a.v0Batch(b)
+	out := maps.Clone(batch)
+	out["batch"] = batch
+	enqueued := make([]map[string]any, 0, len(views))
 	now := a.now()
-	for i, v := range views {
-		enqueued[i] = v0File(v, now)
+	for _, v := range views {
+		if v.Batch != id {
+			failures = append(failures, map[string]any{"filename": originalTransfer(v).Filename, "message": "already queued"})
+			continue
+		}
+		enqueued = append(enqueued, v0File(v, now))
 	}
+
 	out["enqueued"] = enqueued
 	out["failures"] = failures
 	status := http.StatusCreated
-	if len(failures) > 0 {
+	if len(enqueued) == 0 {
+		status = http.StatusOK
+	} else if len(failures) > 0 {
 		status = http.StatusMultiStatus
 	}
 	v0JSON(w, r, status, out)
@@ -467,6 +485,10 @@ func (a *API) v0Batch(b transfers.Batch) map[string]any {
 		"id":          b.ID,
 		"username":    b.Username,
 		"options":     options,
+		"direction":   "Download",
+		"createdAt":   v0Time(b.Created),
+		"searchId":    b.SearchID,
+		"transfers":   files,
 		"requestedAt": v0Time(b.Created),
 		"fileCount":   len(files),
 		"files":       files,

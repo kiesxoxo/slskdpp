@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- Support for Lidarr.Plugin.Slskd searches, batches, multi-disc destinations
+  and cleanup. The optional companion plugin patch in `packaging/lidarr`
+  gives repeat grabs a new download ID after import.
+- Restricted integration keys and a configurable timeout for silent remote queues.
+
+### Fixed
+
+- Restart partial downloads when the offered size changes. Prevent destination
+  conflicts from stalling downloads or sending importers to an older file.
+- Preserve transfer IDs and original peer information across restarts and
+  source changes. Report duplicate and partially accepted batches accurately.
+- Enforce search deadlines, retry failed share scans and drain pending
+  completion events during shutdown.
+- Update Go to 1.26.12 and Vite to 8.3.7.
+
 ### Packaging
 
 - Releases are 64-bit only: there are no more armv7 binaries or images.

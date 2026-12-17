@@ -30,7 +30,7 @@ type searchView struct {
 }
 
 func viewSearch(s *search.Search) searchView {
-	return searchView{ID: s.ID, Query: s.Query, Started: s.Started, Ends: s.Ends, Stats: s.Stats()}
+	return searchView{ID: s.ID, Query: s.Query, Started: s.Started, Ends: s.Deadline(), Stats: s.Stats()}
 }
 
 func (a *API) listSearches(w http.ResponseWriter, r *http.Request) {

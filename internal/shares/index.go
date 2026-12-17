@@ -83,11 +83,12 @@ type Index struct {
 
 // Stats sums up what is shared.
 type Stats struct {
-	Folders  int       `json:"folders"`
-	Files    int       `json:"files"`
-	Bytes    int64     `json:"bytes"`
-	Scanning bool      `json:"scanning"`
-	LastScan time.Time `json:"last_scan,omitzero"`
+	Folders   int       `json:"folders"`
+	Files     int       `json:"files"`
+	Bytes     int64     `json:"bytes"`
+	Scanning  bool      `json:"scanning"`
+	LastError string    `json:"last_error,omitempty"`
+	LastScan  time.Time `json:"last_scan,omitzero"`
 }
 
 // Open loads share roots and the existing index.
@@ -318,9 +319,13 @@ func (x *Index) Stats() Stats {
 
 func (x *Index) refreshStats() {
 	var s Stats
-	x.db.QueryRow(`SELECT count(DISTINCT folder), count(*), coalesce(sum(size), 0) FROM shared_files`).
-		Scan(&s.Folders, &s.Files, &s.Bytes)
+	if err := x.db.QueryRow(`SELECT count(DISTINCT folder), count(*), coalesce(sum(size), 0) FROM shared_files`).
+		Scan(&s.Folders, &s.Files, &s.Bytes); err != nil {
+		x.log.Warn("refreshing share statistics", "err", err)
+		return
+	}
 	x.mu.Lock()
+	s.LastError = x.stats.LastError
 	s.Scanning, s.LastScan = x.stats.Scanning, x.stats.LastScan
 	x.stats = s
 	x.mu.Unlock()
@@ -348,12 +353,17 @@ func (x *Index) Run(ctx context.Context) {
 		go x.watch(ctx, w)
 	}
 	x.Rescan()
+	var retry <-chan time.Time
+	backoff := time.Second
 	rescan := time.NewTicker(x.cfg.RescanInterval)
 	defer rescan.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-retry:
+			retry = nil
+			x.wake()
 		case <-rescan.C:
 			x.Rescan()
 		case <-x.kick:
@@ -364,6 +374,13 @@ func (x *Index) Run(ctx context.Context) {
 			x.scanDirty(sctx)
 			x.mu.Lock()
 			x.stopScan = nil
+			if x.stats.LastError != "" && retry == nil {
+				retry = time.After(backoff)
+				backoff = min(backoff*2, time.Minute)
+			} else if x.stats.LastError == "" {
+				retry = nil
+				backoff = time.Second
+			}
 			x.mu.Unlock()
 			cancel()
 		}
@@ -410,6 +427,7 @@ func (x *Index) scanDirty(ctx context.Context) {
 		dirs = append(dirs, d)
 	}
 	clear(x.dirty)
+	x.stats.LastError = ""
 	x.stats.Scanning = true
 	x.mu.Unlock()
 	defer func() {
@@ -456,6 +474,10 @@ func (x *Index) scanDirty(ctx context.Context) {
 			x.dirty[d] = true
 			x.mu.Unlock()
 		} else if err != nil {
+			x.mu.Lock()
+			x.dirty[d] = true
+			x.stats.LastError = err.Error()
+			x.mu.Unlock()
 			x.log.Warn("scanning share", "share", r.Alias, "dir", d, "err", err)
 		}
 		changed = changed || c

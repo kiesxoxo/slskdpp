@@ -99,25 +99,30 @@ func slicesEqual(a, b []string) bool {
 }
 
 // uniquePath returns p, or p with " (n)" before the extension if p exists.
-func uniquePath(p string) string {
+func uniquePath(p string) (string, error) {
 	if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
-		return p
+		return p, nil
+	} else if err != nil {
+		return "", err
 	}
 	ext := filepath.Ext(p)
 	stem := strings.TrimSuffix(p, ext)
 	for n := 1; ; n++ {
 		c := fmt.Sprintf("%s (%d)%s", stem, n, ext)
 		if _, err := os.Lstat(c); errors.Is(err, fs.ErrNotExist) {
-			return c
+			return c, nil
+		} else if err != nil {
+			return "", err
 		}
 	}
 }
 
-// moveFile renames src to dst, copying when they are on different file
+// moveFile links and unlinks src to dst, copying when they are on different file
 // systems.
 func moveFile(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
+	// Link is atomic and never replaces an existing destination.
+	if err := os.Link(src, dst); err == nil {
+		return os.Remove(src)
 	}
 	in, err := os.Open(src)
 	if err != nil {

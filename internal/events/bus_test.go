@@ -47,3 +47,22 @@ func TestBusDropsSlowSubscriber(t *testing.T) {
 	}
 	b.Unsubscribe(slow) // safe after the bus dropped it
 }
+
+func TestJournalDrainsAfterBurst(t *testing.T) {
+	b := NewBus()
+	s := b.SubscribeJournal(nil)
+	for range 1024 {
+		b.Publish(Event{Type: TypeDownloadCompleted})
+	}
+	b.Unsubscribe(s)
+	var count uint64
+	for e := range s.C {
+		count++
+		if e.ID != count {
+			t.Fatalf("got %d after %d events", e.ID, count)
+		}
+	}
+	if count != 1024 {
+		t.Fatalf("journal lost events: got %d", count)
+	}
+}

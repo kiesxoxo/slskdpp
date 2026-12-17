@@ -210,6 +210,7 @@ func newEnvWith(t *testing.T, edit func(*Config, *Deps)) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(h.Close)
 	e.srv = httptest.NewServer(h)
 	t.Cleanup(e.srv.Close)
 	jar, _ := cookiejar.New(nil)

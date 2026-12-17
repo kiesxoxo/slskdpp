@@ -6,6 +6,7 @@ package api
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"runtime"
 	"runtime/debug"
@@ -29,6 +30,12 @@ func v0VersionState() map[string]any {
 // slskdpp lacks (VPN, relay, rooms) show as slskd shows them unused.
 func (a *API) v0Application(w http.ResponseWriter, r *http.Request) {
 	st := a.net.ServerStatus()
+	server := a.v0Server()
+	if tcp, ok := st.Remote.(*net.TCPAddr); ok {
+		server["ipEndPoint"] = tcp.String()
+	} else {
+		delete(server, "ipEndPoint")
+	}
 	shares := a.shares.Stats()
 	up := a.uploads.Status()
 	parent := a.net.DistribParent()
@@ -50,7 +57,7 @@ func (a *API) v0Application(w http.ResponseWriter, r *http.Request) {
 		"version":          v0VersionState(),
 		"pendingReconnect": false,
 		"pendingRestart":   pendingRestart,
-		"server":           a.v0Server(),
+		"server":           server,
 		"connectionWatchdog": map[string]any{
 			"isEnabled":              !st.LoggedIn && !st.Paused,
 			"isAttemptingConnection": st.Connecting,
@@ -70,7 +77,7 @@ func (a *API) v0Application(w http.ResponseWriter, r *http.Request) {
 		},
 		"distributedNetwork": dist,
 		"shares": map[string]any{
-			"scanPending": false, "scanning": shares.Scanning, "ready": !shares.Scanning, "faulted": false,
+			"scanPending": false, "scanning": shares.Scanning, "ready": !shares.Scanning && shares.LastError == "", "faulted": shares.LastError != "",
 			"cancelled": false, "scanProgress": progress, "hosts": []string{"local"},
 			"directories": shares.Folders, "files": shares.Files,
 		},

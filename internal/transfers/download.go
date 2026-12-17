@@ -21,6 +21,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/kiesxoxo/slskdpp/internal/client"
 	"github.com/kiesxoxo/slskdpp/internal/protocol"
 	"github.com/kiesxoxo/slskdpp/internal/search"
@@ -68,7 +70,11 @@ type Download struct {
 	Completed   time.Time
 	Batch       string // the slskd-compatible batch it was queued in, if any
 
+	TransferID                 string
+	OriginalUser, OriginalFile string
+	ExactDest                  bool
 	// Not persisted.
+	lastQueueAck time.Time
 	started      time.Time // when the current transfer began
 	token        uint32
 	speed        float64
@@ -82,26 +88,29 @@ type Download struct {
 
 // View is a download as the API shows it.
 type View struct {
-	ID          int64     `json:"id"`
-	Username    string    `json:"username"`
-	Filename    string    `json:"filename"`
-	Name        string    `json:"name"`
-	Folder      string    `json:"folder"` // local folder, relative to the downloads directory
-	Size        uint64    `json:"size"`
-	Bytes       uint64    `json:"bytes"`
-	State       State     `json:"state"`
-	Error       string    `json:"error,omitempty"`
-	Attempts    int       `json:"attempts"`
-	Sources     int       `json:"sources"`             // sources tried, including the current one
-	Searching   bool      `json:"searching,omitempty"` // looking for another source
-	QueuePlace  uint32    `json:"queue_place,omitempty"`
-	Speed       uint64    `json:"speed"` // bytes per second while transferring
-	NextAttempt time.Time `json:"next_attempt,omitzero"`
-	Created     time.Time `json:"created"`
-	Updated     time.Time `json:"updated"`
-	Completed   time.Time `json:"completed,omitzero"`
-	Started     time.Time `json:"started,omitzero"` // when the current or last transfer began
-	Batch       string    `json:"batch,omitempty"`
+	TransferID   string    `json:"-"`
+	OriginalUser string    `json:"-"`
+	OriginalFile string    `json:"-"`
+	ID           int64     `json:"id"`
+	Username     string    `json:"username"`
+	Filename     string    `json:"filename"`
+	Name         string    `json:"name"`
+	Folder       string    `json:"folder"` // local folder, relative to the downloads directory
+	Size         uint64    `json:"size"`
+	Bytes        uint64    `json:"bytes"`
+	State        State     `json:"state"`
+	Error        string    `json:"error,omitempty"`
+	Attempts     int       `json:"attempts"`
+	Sources      int       `json:"sources"`             // sources tried, including the current one
+	Searching    bool      `json:"searching,omitempty"` // looking for another source
+	QueuePlace   uint32    `json:"queue_place,omitempty"`
+	Speed        uint64    `json:"speed"` // bytes per second while transferring
+	NextAttempt  time.Time `json:"next_attempt,omitzero"`
+	Created      time.Time `json:"created"`
+	Updated      time.Time `json:"updated"`
+	Completed    time.Time `json:"completed,omitzero"`
+	Started      time.Time `json:"started,omitzero"` // when the current or last transfer began
+	Batch        string    `json:"batch,omitempty"`
 }
 
 func (d *Download) view() View {
@@ -112,6 +121,7 @@ func (d *Download) view() View {
 		Sources: len(d.Tried) + 1, Searching: d.searching,
 		Created: d.Created, Updated: d.Updated, Completed: d.Completed,
 		Started: d.started, Batch: d.Batch,
+		TransferID: d.TransferID, OriginalUser: d.OriginalUser, OriginalFile: d.OriginalFile,
 	}
 	if d.State == StateRemoteQueued {
 		v.QueuePlace = d.queuePlace
@@ -139,6 +149,7 @@ type Searcher interface {
 }
 
 type Config struct {
+	QueueTimeout  time.Duration
 	DownloadDir   string
 	IncompleteDir string
 	// MaxAttempts is how many times a source is tried before looking for
@@ -219,12 +230,13 @@ type Manager struct {
 	// file systems, so it happens outside mu.
 	placeMu sync.Mutex
 
-	mu        sync.Mutex
-	ctx       context.Context
-	downloads map[int64]*Download
-	offline   map[string]time.Time // users seen offline, and since when
-	requests  int                  // QueueUpload requests in flight
-	nextAlt   time.Time            // earliest start for the next source search
+	mu           sync.Mutex
+	ctx          context.Context
+	downloads    map[int64]*Download
+	byTransferID map[string]*Download
+	offline      map[string]time.Time // users seen offline, and since when
+	requests     int                  // QueueUpload requests in flight
+	nextAlt      time.Time            // earliest start for the next source search
 	// hints remember where a file from a remote folder was found again,
 	// keyed by old user and folder, so the folder's other files try the
 	// same place before searching.
@@ -276,18 +288,19 @@ func New(cfg Config, db *sql.DB, net Network, searcher Searcher) (*Manager, erro
 		log = slog.Default()
 	}
 	m := &Manager{
-		cfg:       cfg,
-		log:       log.With("component", "downloads"),
-		db:        db,
-		net:       net,
-		searcher:  searcher,
-		t:         defaultTiming,
-		limit:     newBucket(cfg.SpeedLimit),
-		kick:      make(chan struct{}, 1),
-		ctx:       context.Background(),
-		downloads: make(map[int64]*Download),
-		offline:   make(map[string]time.Time),
-		hints:     make(map[string]sourceHint),
+		cfg:          cfg,
+		log:          log.With("component", "downloads"),
+		db:           db,
+		net:          net,
+		searcher:     searcher,
+		t:            defaultTiming,
+		limit:        newBucket(cfg.SpeedLimit),
+		kick:         make(chan struct{}, 1),
+		ctx:          context.Background(),
+		downloads:    make(map[int64]*Download),
+		byTransferID: make(map[string]*Download),
+		offline:      make(map[string]time.Time),
+		hints:        make(map[string]sourceHint),
 	}
 	saved, err := loadDownloads(db)
 	if err != nil {
@@ -306,6 +319,7 @@ func New(cfg Config, db *sql.DB, net Network, searcher Searcher) (*Manager, erro
 			}
 		}
 		m.downloads[d.ID] = d
+		m.byTransferID[d.TransferID] = d
 	}
 	return m, nil
 }
@@ -351,6 +365,8 @@ func (m *Manager) Enqueue(username string, files []FileRequest, folder string) (
 
 // EnqueueOptions say where and how queued files go.
 type EnqueueOptions struct {
+	// ExactDest is for clients that reconstruct the path from the remote name.
+	ExactDest bool
 	// Folder is the remote folder being downloaded: files keep their
 	// layout below it.
 	Folder string
@@ -359,6 +375,9 @@ type EnqueueOptions struct {
 	// every file goes directly into it.
 	Batch *Batch
 }
+
+// ErrDestinationConflict means a legacy client cannot locate the new file unambiguously.
+var ErrDestinationConflict = errors.New("download destination already occupied or cannot preserve remote name")
 
 // ErrBatchExists is returned when a batch ID is already taken.
 var ErrBatchExists = errors.New("a batch with this id exists")
@@ -399,8 +418,19 @@ func (m *Manager) EnqueueWith(username string, files []FileRequest, opts Enqueue
 	}
 	active := map[string]*Download{}
 	for _, d := range m.downloads {
+		if !d.State.Done() && d.OriginalUser == username {
+			active[d.OriginalFile] = d
+		}
 		if !d.State.Done() && d.Username == username {
 			active[d.Filename] = d
+		}
+	}
+	reserved := map[string]bool{}
+	if opts.ExactDest {
+		for _, d := range m.downloads {
+			if !d.State.Done() {
+				reserved[d.Dest] = true
+			}
 		}
 	}
 	var out, added []*Download
@@ -410,15 +440,29 @@ func (m *Manager) EnqueueWith(username string, files []FileRequest, opts Enqueue
 			continue
 		}
 		if d := active[f.Path]; d != nil {
+			if opts.ExactDest && !d.ExactDest {
+				return nil, ErrDestinationConflict
+			}
 			out = append(out, d)
 			continue
 		}
 		d := &Download{
+			TransferID: uuid.NewString(), OriginalUser: username, OriginalFile: f.Path, ExactDest: opts.ExactDest,
 			Username: username, Filename: f.Path, Size: f.Size, Dest: destFor(f.Path, opts.Folder),
 			State: StateQueued, NextAttempt: now, Created: now, Updated: now, Batch: batch,
 		}
 		if dest != "" {
 			d.Dest = dest + "/" + cleanName(path.Base(strings.ReplaceAll(f.Path, `\`, "/")))
+		}
+		if opts.ExactDest {
+			parts := remoteParts(f.Path)
+			if len(parts) == 0 || strings.Join(parts[max(0, len(parts)-2):], "/") != d.Dest || reserved[d.Dest] {
+				return nil, ErrDestinationConflict
+			}
+			if _, err := os.Lstat(filepath.Join(m.cfg.DownloadDir, d.Dest)); !os.IsNotExist(err) {
+				return nil, ErrDestinationConflict
+			}
+			reserved[d.Dest] = true
 		}
 		if err := insertDownload(tx, d); err != nil {
 			return nil, err
@@ -432,6 +476,7 @@ func (m *Manager) EnqueueWith(username string, files []FileRequest, opts Enqueue
 	}
 	for _, d := range added {
 		m.downloads[d.ID] = d
+		m.byTransferID[d.TransferID] = d
 		m.cfg.OnUpdate(d.view())
 	}
 	views := make([]View, len(out))
@@ -516,6 +561,16 @@ func (m *Manager) ListUser(username string) []View {
 	return out
 }
 
+func (m *Manager) ByTransferID(id string) (View, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, ok := m.byTransferID[id]
+	if !ok {
+		return View{}, false
+	}
+	return d.view(), true
+}
+
 func (m *Manager) Get(id int64) (View, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -595,6 +650,7 @@ func (m *Manager) Remove(id int64) error {
 		d.State = StateCancelled // a running transfer sees this and stops
 	}
 	delete(m.downloads, id)
+	delete(m.byTransferID, d.TransferID)
 	err := deleteDownload(m.db, id)
 	if err == nil && d.Batch != "" {
 		if perr := pruneBatches(m.db); perr != nil {
@@ -709,6 +765,7 @@ func (m *Manager) HandlePeer(username string, msg any) bool {
 		}
 		delete(m.places, key)
 		if d := m.activeLocked(username, v.Filename); d != nil && d.State == StateRemoteQueued {
+			d.lastQueueAck = time.Now()
 			d.queuePlace = v.Place
 			m.cfg.OnUpdate(d.view())
 		}
@@ -738,7 +795,15 @@ func (m *Manager) transferRequest(username string, r protocol.TransferRequest) {
 	d := m.activeLocked(username, r.Filename)
 	if d != nil && d.State != StateTransferring && !d.searching {
 		d.token = r.Token
-		if r.Size > 0 {
+		if r.Size > 0 && r.Size != d.Size {
+			// A partial from the previous revision cannot be resumed safely.
+			if err := os.Remove(m.partPath(d)); err != nil && !os.IsNotExist(err) {
+				m.failLocked(d, err.Error())
+				m.mu.Unlock()
+				go m.send(username, resp)
+				return
+			}
+			d.Bytes = 0
 			d.Size = r.Size
 		}
 		d.State = StateInitializing
@@ -785,7 +850,7 @@ func (m *Manager) HandleFileConn(username string, token uint32, conn net.Conn) {
 	err := m.receive(ctx, d, conn, part, size)
 	var final string
 	if err == nil {
-		final, err = m.place(part, size, dest)
+		final, err = m.placeFile(part, size, dest, d.ExactDest)
 	}
 
 	m.mu.Lock()
@@ -804,6 +869,12 @@ func (m *Manager) HandleFileConn(username string, token uint32, conn net.Conn) {
 			d.Bytes = uint64(st.Size())
 		}
 		m.log.Info("download attempt failed", "user", username, "file", d.Filename, "err", err)
+		if d.ExactDest && os.IsExist(err) {
+			d.State = StateFailed
+			d.Error = ErrDestinationConflict.Error()
+			m.saveLocked(d)
+			return
+		}
 		m.failLocked(d, err.Error())
 		return
 	}
@@ -894,6 +965,9 @@ func (m *Manager) progress(d *Download, bytes uint64, speed float64) {
 // place checks a received file and moves it to dest under the downloads
 // directory, or next to it if that name is taken, returning where it went.
 func (m *Manager) place(part string, size uint64, dest string) (string, error) {
+	return m.placeFile(part, size, dest, false)
+}
+func (m *Manager) placeFile(part string, size uint64, dest string, exact bool) (string, error) {
 	st, err := os.Stat(part)
 	if err != nil {
 		return "", err
@@ -904,9 +978,15 @@ func (m *Manager) place(part string, size uint64, dest string) (string, error) {
 	}
 	m.placeMu.Lock()
 	defer m.placeMu.Unlock()
-	final := uniquePath(filepath.Join(m.cfg.DownloadDir, filepath.FromSlash(dest)))
+	final := filepath.Join(m.cfg.DownloadDir, filepath.FromSlash(dest))
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
 		return "", err
+	}
+	if !exact {
+		final, err = uniquePath(final)
+		if err != nil {
+			return "", err
+		}
 	}
 	return final, moveFile(part, final)
 }
@@ -1012,6 +1092,10 @@ func (m *Manager) schedule() {
 				m.switchSourceLocked(d)
 				continue
 			}
+			if loggedIn && !offline && m.cfg.QueueTimeout > 0 && now.Sub(d.lastQueueAck) >= m.cfg.QueueTimeout {
+				m.failLocked(d, "remote queue stopped responding")
+				continue
+			}
 			if loggedIn && !offline && now.Sub(d.placeChecked) >= m.t.placeEvery {
 				d.placeChecked = now
 				go m.send(d.Username, protocol.PlaceInQueueRequest{Filename: d.Filename})
@@ -1058,6 +1142,7 @@ func (m *Manager) request(id int64, username, filename string) {
 	switch {
 	case err == nil:
 		d.State = StateRemoteQueued
+		d.lastQueueAck = time.Now()
 		d.Error = ""
 		d.queuePlace = 0
 		// Ask for our place soon, then every placeEvery.
@@ -1224,7 +1309,12 @@ func (m *Manager) findSource(ctx context.Context, id int64, filename string, siz
 func (m *Manager) useSourceLocked(d *Download, tried []string, user, filename string, size uint64) {
 	m.log.Info("switching download source", "file", path.Base(d.Dest), "from", d.Username, "to", user)
 	// Another user's copy may differ byte for byte, so start over.
-	os.Remove(m.partPath(d))
+	if err := os.Remove(m.partPath(d)); err != nil && !os.IsNotExist(err) {
+		d.State = StateFailed
+		d.Error = err.Error()
+		m.saveLocked(d)
+		return
+	}
 	d.Tried = tried
 	d.Username = user
 	d.Filename = filename

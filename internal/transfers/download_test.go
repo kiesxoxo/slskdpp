@@ -316,7 +316,7 @@ func TestRestartRequeues(t *testing.T) {
 
 func TestBatchDestination(t *testing.T) {
 	e := newEnv(t)
-	b := Batch{ID: "b1", ExternalID: "ext", Destination: `Artist\Album: Live`}
+	b := Batch{ID: "b1", SearchID: "s1", ExternalID: "ext", Destination: `Artist\Album: Live`}
 	views, err := e.m.EnqueueWith("bob", []FileRequest{{Path: `@@x\Album\CD1\01.flac`, Size: 1}, {Path: `@@x\Album\CD2\02.flac`, Size: 1}},
 		EnqueueOptions{Batch: &b})
 	if err != nil {
@@ -335,11 +335,11 @@ func TestBatchDestination(t *testing.T) {
 	}
 
 	e.start() // restart
-	if v, ok := e.m.Get(views[0].ID); !ok || v.Batch != "b1" {
+	if v, ok := e.m.Get(views[0].ID); !ok || v.Batch != "b1" || v.TransferID == "" || v.TransferID != views[0].TransferID {
 		t.Errorf("after restart %+v", v)
 	}
 	got, ok := e.m.Batch("b1")
-	if !ok || got.Username != "bob" || got.ExternalID != "ext" || got.Destination != "Artist/Album_ Live" || got.Created.IsZero() {
+	if !ok || got.SearchID != "s1" || got.Username != "bob" || got.ExternalID != "ext" || got.Destination != "Artist/Album_ Live" || got.Created.IsZero() {
 		t.Errorf("batch %+v", got)
 	}
 	e.m.Remove(views[0].ID)
@@ -423,7 +423,7 @@ func TestDeniedSwitchesSource(t *testing.T) {
 	e.search.HandleResponse("carol", protocol.FileSearchResponse{Token: token, Files: []protocol.File{{Name: other, Size: 5000}}, SlotFree: true})
 	e.expect("carol", protocol.QueueUpload{Filename: other})
 	got := e.waitState(v.ID, StateRemoteQueued)
-	if got.Username != "carol" || got.Sources != 2 || got.Attempts != 0 {
+	if got.OriginalUser != "bob" || got.OriginalFile != remote || got.Username != "carol" || got.Sources != 2 || got.Attempts != 0 {
 		t.Errorf("after switch: %+v", got)
 	}
 	if len(e.search.List()) != 0 {

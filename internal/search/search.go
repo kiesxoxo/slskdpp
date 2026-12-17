@@ -79,11 +79,13 @@ func NewManager(net Network, opts Options) *Manager {
 }
 
 // Start sends a search to the network.
-func (m *Manager) Start(query string) (*Search, error) { return m.start(query, false, false) }
+func (m *Manager) Start(query string) (*Search, error) { return m.start(query, false, false, 0) }
 
 // StartBackground sends a search that List leaves out, for searches the
 // user did not ask for, such as looking for another source of a file.
-func (m *Manager) StartBackground(query string) (*Search, error) { return m.start(query, true, false) }
+func (m *Manager) StartBackground(query string) (*Search, error) {
+	return m.start(query, true, false, 0)
+}
 
 // WishlistNetwork is implemented by networks that can send wishlist
 // searches, which the server rate-limits separately.
@@ -93,9 +95,14 @@ type WishlistNetwork interface {
 
 // StartWishlist sends a background search as a wishlist search when the
 // network supports it.
-func (m *Manager) StartWishlist(query string) (*Search, error) { return m.start(query, true, true) }
+func (m *Manager) StartWishlist(query string) (*Search, error) { return m.start(query, true, true, 0) }
 
-func (m *Manager) start(query string, background, wishlist bool) (*Search, error) {
+// StartIdle ends a compatibility search after a period without new responses.
+func (m *Manager) StartIdle(query string, idle time.Duration) (*Search, error) {
+	return m.start(query, false, false, idle)
+}
+
+func (m *Manager) start(query string, background, wishlist bool, idle time.Duration) (*Search, error) {
 	query = strings.Join(strings.Fields(query), " ")
 	if query == "" {
 		return nil, errors.New("search: empty query")
@@ -106,13 +113,18 @@ func (m *Manager) start(query string, background, wishlist bool) (*Search, error
 		Query:      query,
 		Background: background,
 		Started:    now,
-		Ends:       now.Add(m.opts.Window),
+		idle:       idle,
+		deadline:   now.Add(m.opts.Window),
 		terms:      queryTerms(query),
 		now:        m.now,
 		hits:       make(map[hitKey]*FolderHit),
 		users:      make(map[string]struct{}),
 		maxResp:    m.opts.MaxResponses,
 		maxFiles:   m.opts.MaxFiles,
+	}
+	if idle > 0 {
+		s.deadline = now.Add(idle)
+
 	}
 	s.onDone = func() { m.opts.OnDone(s) }
 	var evicted []*Search
@@ -137,7 +149,9 @@ func (m *Manager) start(query string, background, wishlist bool) (*Search, error
 		return nil, err
 	}
 	s.mu.Lock()
-	s.timer = time.AfterFunc(m.opts.Window, s.Stop)
+	if !s.stopped {
+		s.timer = time.AfterFunc(s.deadline.Sub(s.now()), s.expire)
+	}
 	s.mu.Unlock()
 	return s, nil
 }
@@ -206,11 +220,11 @@ func (m *Manager) expireLocked(now time.Time) {
 
 // Search is one outgoing search and the folder hits collected so far.
 type Search struct {
-	ID         uint32
-	Query      string
-	Started    time.Time
-	Ends       time.Time // responses after this are dropped
-	Background bool      // started by slskdpp itself, not listed
+	ID      uint32
+	Query   string
+	Started time.Time
+
+	Background bool // started by slskdpp itself, not listed
 
 	terms    []string
 	now      func() time.Time
@@ -220,11 +234,13 @@ type Search struct {
 	timer    *time.Timer
 	doneOnce sync.Once
 
-	mu      sync.Mutex
-	stopped bool
-	hits    map[hitKey]*FolderHit
-	users   map[string]struct{}
-	files   int
+	mu                  sync.Mutex
+	stopped             bool
+	idle                time.Duration
+	deadline, cancelled time.Time
+	hits                map[hitKey]*FolderHit
+	users               map[string]struct{}
+	files               int
 }
 
 type hitKey struct{ user, folder string }
@@ -235,6 +251,8 @@ type Stats struct {
 	Folders   int  `json:"folders"`
 	Active    bool `json:"active"`
 }
+
+func (s *Search) Deadline() time.Time { s.mu.Lock(); defer s.mu.Unlock(); return s.deadline }
 
 func (s *Search) Stats() Stats {
 	s.mu.Lock()
@@ -250,6 +268,9 @@ func (s *Search) Stats() Stats {
 // Stop makes the search ignore further responses.
 func (s *Search) Stop() {
 	s.mu.Lock()
+	if s.activeLocked() {
+		s.cancelled = s.now()
+	}
 	s.stopped = true
 	t := s.timer
 	s.mu.Unlock()
@@ -263,7 +284,31 @@ func (s *Search) Stop() {
 	})
 }
 
-func (s *Search) activeLocked() bool { return !s.stopped && s.now().Before(s.Ends) }
+func (s *Search) activeLocked() bool { return !s.stopped && s.now().Before(s.deadline) }
+
+func (s *Search) expire() {
+	s.mu.Lock()
+	if !s.stopped && s.idle > 0 && s.activeLocked() {
+		s.timer.Reset(s.deadline.Sub(s.now()))
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.Stop()
+}
+
+// End reports the terminal timestamp and whether the caller stopped the search.
+func (s *Search) End() (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.cancelled.IsZero() {
+		return s.cancelled, true
+	}
+	if s.activeLocked() {
+		return time.Time{}, false
+	}
+	return s.deadline, false
+}
 
 // Hits returns the folder hits that pass f, best first.
 func (s *Search) Hits(f Filter) []FolderHit {
@@ -294,6 +339,9 @@ func (s *Search) add(username string, r protocol.FileSearchResponse) []FolderHit
 		return nil
 	}
 	s.users[username] = struct{}{}
+	if s.idle > 0 {
+		s.deadline = s.now().Add(s.idle)
+	}
 
 	var touched []*FolderHit
 	for _, pf := range r.Files {

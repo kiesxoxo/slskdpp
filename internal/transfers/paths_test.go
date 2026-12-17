@@ -35,12 +35,12 @@ func TestDestFor(t *testing.T) {
 func TestUniquePath(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "a.mp3")
-	if uniquePath(p) != p {
+	if got, err := uniquePath(p); err != nil || got != p {
 		t.Error("free path changed")
 	}
 	os.WriteFile(p, nil, 0o644)
 	os.WriteFile(filepath.Join(dir, "a (1).mp3"), nil, 0o644)
-	if got := uniquePath(p); got != filepath.Join(dir, "a (2).mp3") {
+	if got, err := uniquePath(p); err != nil || got != filepath.Join(dir, "a (2).mp3") {
 		t.Errorf("uniquePath = %s", got)
 	}
 }

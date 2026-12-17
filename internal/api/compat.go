@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -26,7 +27,7 @@ import (
 // compatVersion is the slskd version we answer as. Clients check it to
 // pick response formats (soularr expects directory listings as a list
 // after 0.22.2).
-const compatVersion = "0.24.0"
+const compatVersion = "0.26.0"
 
 func (a *API) routesV0(mux *http.ServeMux) {
 	h := func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, a.auth(fn)) }
@@ -138,11 +139,10 @@ func isUUID(s string) bool {
 // v0Search is an slskd search: one of ours plus the options slskd applies
 // to its responses.
 type v0Search struct {
-	id      string
-	search  uint32
-	timeout time.Duration
+	id     string
+	search uint32
+
 	started time.Time
-	stopped bool
 
 	filter        bool
 	maxQueue      int
@@ -207,19 +207,25 @@ func (a *API) v0StartSearch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "not connected to the Soulseek server")
 		return
 	}
-	s, err := a.searches.Start(req.SearchText)
+	s, err := a.searches.StartIdle(req.SearchText, time.Duration(min(max(req.SearchTimeout, 1000), 600_000))*time.Millisecond)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	vs := &v0Search{
-		id: id, search: s.ID, started: time.Now(),
-		timeout:  time.Duration(min(max(req.SearchTimeout, 1000), 600_000)) * time.Millisecond,
+		id: id, search: s.ID, started: s.Started,
+
 		filter:   req.FilterResponses == nil || *req.FilterResponses,
 		maxQueue: req.MaximumPeerQueueLength, minSpeed: req.MinimumPeerUploadSpeed,
 		minFiles: req.MinimumResponseFileCount, responseLimit: req.ResponseLimit, fileLimit: req.FileLimit,
 	}
 	a.v0.mu.Lock()
+	if _, taken := a.v0.byID[id]; taken {
+		a.v0.mu.Unlock()
+		a.searches.Remove(s.ID)
+		writeError(w, http.StatusConflict, "a search with this id exists")
+		return
+	}
 	// Forget searches the manager has dropped, so the map stays small
 	// for clients that never delete theirs.
 	for old, o := range a.v0.byID {
@@ -232,25 +238,21 @@ func (a *API) v0StartSearch(w http.ResponseWriter, r *http.Request) {
 	v0JSON(w, r, http.StatusOK, a.v0State(vs, s, false))
 }
 
-func (vs *v0Search) state() string {
-	switch {
-	case vs.stopped:
-		return "Completed, Cancelled"
-	case time.Since(vs.started) < vs.timeout:
-		return "InProgress"
-	}
-	return "Completed, TimedOut"
-}
-
 func (a *API) v0State(vs *v0Search, s *search.Search, withResponses bool) map[string]any {
 	// Clients poll this while a search runs, so counting must not build
 	// every file's details.
+	ended, cancelled := s.End()
 	picked := a.v0Pick(vs, s)
 	files := 0
 	for _, resp := range picked {
 		files += resp.files
 	}
-	state := vs.state()
+	state := "InProgress"
+	if cancelled {
+		state = "Completed, Cancelled"
+	} else if !ended.IsZero() {
+		state = "Completed, TimedOut"
+	}
 	out := map[string]any{
 		"id":              vs.id,
 		"searchText":      s.Query,
@@ -264,7 +266,7 @@ func (a *API) v0State(vs *v0Search, s *search.Search, withResponses bool) map[st
 		"responses":       []any{},
 	}
 	if state != "InProgress" {
-		out["endedAt"] = vs.started.Add(vs.timeout).UTC().Format(time.RFC3339Nano)
+		out["endedAt"] = ended.UTC().Format(time.RFC3339Nano)
 	}
 	if withResponses {
 		out["responses"] = v0Show(s, picked)
@@ -401,10 +403,7 @@ func (a *API) v0SearchResponses(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) v0StopSearch(w http.ResponseWriter, r *http.Request) {
-	if vs, s, ok := a.v0Lookup(w, r); ok {
-		a.v0.mu.Lock()
-		vs.stopped = true
-		a.v0.mu.Unlock()
+	if _, s, ok := a.v0Lookup(w, r); ok {
 		s.Stop()
 		w.WriteHeader(http.StatusOK)
 	}
@@ -466,6 +465,7 @@ func v0Duration(d time.Duration) string {
 }
 
 func v0File(v transfers.View, now time.Time) map[string]any {
+	v = originalTransfer(v)
 	state := v0States[v.State]
 	if v.State == transfers.StateFailed && strings.HasPrefix(v.Error, "denied") {
 		state = "Completed, Rejected"
@@ -475,12 +475,15 @@ func v0File(v transfers.View, now time.Time) map[string]any {
 		pct = float64(v.Bytes) / float64(v.Size) * 100
 	}
 	m := map[string]any{
-		"id":               v0TransferID(v.ID),
+		"id":               cmp.Or(v.TransferID, v0TransferID(v.ID)),
 		"username":         v.Username,
 		"direction":        "Download",
 		"filename":         v.Filename,
 		"size":             v.Size,
 		"startOffset":      0,
+		"attempts":         v.Attempts,
+		"nextAttemptAt":    v0Time(v.NextAttempt),
+		"removed":          false,
 		"state":            state,
 		"requestedAt":      v0Time(v.Created),
 		"enqueuedAt":       v0Time(v.Created),
@@ -587,9 +590,28 @@ func (a *API) v0Downloads(w http.ResponseWriter, r *http.Request) {
 	v0JSON(w, r, http.StatusOK, v0Group(a.downloads.List(), a.now()))
 }
 
+// Keep the identity Lidarr grabbed even when the native queue changes peers.
+func originalTransfer(v transfers.View) transfers.View {
+	if v.OriginalUser != "" {
+		v.Username, v.Filename = v.OriginalUser, v.OriginalFile
+	}
+	return v
+}
+
+func (a *API) originalDownloads(user string) []transfers.View {
+	var out []transfers.View
+	for _, v := range a.downloads.List() {
+		v = originalTransfer(v)
+		if v.Username == user {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func (a *API) v0UserDownloads(w http.ResponseWriter, r *http.Request) {
 	user := r.PathValue("username")
-	groups := v0Group(a.downloads.ListUser(user), a.now())
+	groups := v0Group(a.originalDownloads(user), a.now())
 	if len(groups) == 0 {
 		v0JSON(w, r, http.StatusOK, map[string]any{"username": user, "directories": []any{}})
 		return
@@ -615,7 +637,11 @@ func (a *API) v0Enqueue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no files to download")
 		return
 	}
-	views, err := a.downloads.Enqueue(r.PathValue("username"), files, "")
+	views, err := a.downloads.EnqueueWith(r.PathValue("username"), files, transfers.EnqueueOptions{ExactDest: true})
+	if errors.Is(err, transfers.ErrDestinationConflict) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -627,14 +653,14 @@ func (a *API) v0Enqueue(w http.ResponseWriter, r *http.Request) {
 	v0JSON(w, r, http.StatusCreated, map[string]any{"enqueued": enqueued, "failed": []any{}})
 }
 
-// v0Find looks a download up by ID alone: after a source switch its user
-// is no longer the one the client queued it from.
+// v0Find accepts the original peer as well as a replacement source.
 func (a *API) v0Find(w http.ResponseWriter, r *http.Request) (transfers.View, bool) {
-	id, ok := v0TransferIDFrom(w, r)
-	if !ok {
+	id := strings.ToLower(r.PathValue("id"))
+	if !isUUID(id) {
+		writeError(w, http.StatusBadRequest, "id must be a GUID")
 		return transfers.View{}, false
 	}
-	if v, ok := a.downloads.Get(id); ok {
+	if v, ok := a.downloads.ByTransferID(id); ok && (v.Username == r.PathValue("username") || v.OriginalUser == r.PathValue("username")) {
 		return v, true
 	}
 	writeError(w, http.StatusNotFound, "no such transfer")

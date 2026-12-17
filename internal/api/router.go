@@ -57,7 +57,8 @@ type Config struct {
 	// SessionKey signs session cookies; see LoadOrCreateKey.
 	SessionKey []byte
 	// APIKeys are accepted besides the keys created in the UI.
-	APIKeys []string
+	APIKeys         []string
+	IntegrationKeys []string
 	// TrustedProxies may set X-Forwarded-For; see clientIP. Empty means
 	// loopback only.
 	TrustedProxies []netip.Prefix
@@ -130,8 +131,20 @@ type API struct {
 	now             func() time.Time
 }
 
-// New returns the HTTP handler for the API and UI.
-func New(cfg Config, d Deps) (http.Handler, error) {
+// Handler serves the API and UI and owns the journal subscription.
+type Handler struct {
+	http.Handler
+	drain func()
+}
+
+// Close waits for pending completion events before SQLite is closed.
+func (h *Handler) Close() {
+	if h.drain != nil {
+		h.drain()
+	}
+}
+
+func New(cfg Config, d Deps) (*Handler, error) {
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
@@ -161,8 +174,12 @@ func New(cfg Config, d Deps) (http.Handler, error) {
 	if a.v0Events, err = newV0Events(d.DB); err != nil {
 		return nil, fmt.Errorf("loading slskd events: %w", err)
 	}
+	h := &Handler{}
 	if a.bus != nil && a.downloads != nil {
-		go a.watchV0Events(a.subscribeV0Events())
+		sub := a.subscribeV0Events()
+		done := make(chan struct{})
+		go func() { defer close(done); a.watchV0Events(sub) }()
+		h.drain = func() { a.bus.Unsubscribe(sub); <-done }
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/session", a.login)
@@ -227,7 +244,21 @@ func New(cfg Config, d Deps) (http.Handler, error) {
 		writeError(w, http.StatusNotFound, "no such endpoint")
 	})
 	mux.Handle("/", a.static())
-	return withBase(cfg.URLBase, securityHeaders(mux)), nil
+	h.Handler = withBase(cfg.URLBase, securityHeaders(v0Paths(mux)))
+	return h, nil
+}
+
+// Accept ASP.NET-style trailing slashes without redirecting request bodies
+// or stripping an escaped slash from a username or base64 path.
+func v0Paths(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v0/") && strings.HasSuffix(r.URL.EscapedPath(), "/") {
+			r = r.Clone(r.Context())
+			r.URL.Path = strings.TrimSuffix(r.URL.Path, "/")
+			r.URL.RawPath = strings.TrimSuffix(r.URL.RawPath, "/")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func securityHeaders(next http.Handler) http.Handler {

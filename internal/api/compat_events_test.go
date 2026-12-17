@@ -174,8 +174,8 @@ func TestV0Batches(t *testing.T) {
 	}
 
 	// Removing its downloads forgets the batch.
-	for _, v := range views {
-		e.do(t, "DELETE", "/api/v0/transfers/downloads/bob/"+v0TransferID(v.ID)+"?remove=true", nil)
+	for _, v := range got.Enqueued {
+		e.do(t, "DELETE", "/api/v0/transfers/downloads/bob/"+v.ID+"?remove=true", nil)
 	}
 	if resp, _ := e.do(t, "GET", "/api/v0/transfers/downloads/batches/"+id, nil); resp.StatusCode != 404 {
 		t.Errorf("batch after removing its downloads: %d", resp.StatusCode)

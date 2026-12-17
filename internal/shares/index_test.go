@@ -393,3 +393,21 @@ func TestAudioAttributes(t *testing.T) {
 		t.Error("browse reply lacks the FLAC's attributes")
 	}
 }
+
+func TestScanRetriesMissingRoot(t *testing.T) {
+	dir := t.TempDir()
+	e := env{t: t, dir: dir, music: filepath.Join(dir, "missing"), dbPath: filepath.Join(dir, "db")}
+	e.open([]Root{ParseRoot("Music=" + e.music)})
+	deadline := time.Now().Add(4 * time.Second)
+	for e.x.Stats().LastError == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("missing root did not report an error")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	write(t, filepath.Join(e.music, "song.flac"), 100)
+	e.waitFiles(1)
+	if e.x.Stats().LastError != "" {
+		t.Error("scan error not cleared")
+	}
+}

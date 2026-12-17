@@ -85,9 +85,11 @@ func NewBus() *Bus { return &Bus{subs: make(map[*Sub]struct{})} }
 // through Unsubscribe or because the subscriber fell too far behind; a
 // subscriber that sees C close should resynchronize its state.
 type Sub struct {
-	C      <-chan Event
-	ch     chan Event
-	filter func(Event) bool
+	C       <-chan Event
+	ch      chan Event
+	filter  func(Event) bool
+	pending []Event
+	wake    chan struct{}
 }
 
 // Subscribe returns a subscription buffering up to buffer events. filter,
@@ -101,11 +103,43 @@ func (b *Bus) Subscribe(buffer int, filter func(Event) bool) *Sub {
 	return s
 }
 
+// SubscribeJournal buffers infrequent persistence events until consumed.
+// A publisher can hold the download lock needed by the reader, so it
+// cannot wait on the reader. Unsubscribe drains all accepted events.
+func (b *Bus) SubscribeJournal(filter func(Event) bool) *Sub {
+	ch := make(chan Event)
+	s := &Sub{C: ch, ch: ch, filter: filter, wake: make(chan struct{}, 1)}
+	b.mu.Lock()
+	b.subs[s] = struct{}{}
+	b.mu.Unlock()
+	go func() {
+		defer close(ch)
+		for {
+			_, open := <-s.wake
+			b.mu.Lock()
+			pending := s.pending
+			s.pending = nil
+			b.mu.Unlock()
+			for _, e := range pending {
+				ch <- e
+			}
+			if !open {
+				return
+			}
+		}
+	}()
+	return s
+}
+
 func (b *Bus) Unsubscribe(s *Sub) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.subs[s]; ok {
 		delete(b.subs, s)
+		if s.wake != nil {
+			close(s.wake)
+			return
+		}
 		close(s.ch)
 	}
 }
@@ -119,6 +153,14 @@ func (b *Bus) Publish(e Event) {
 	e.ID = b.seq
 	for s := range b.subs {
 		if s.filter != nil && !s.filter(e) {
+			continue
+		}
+		if s.wake != nil {
+			s.pending = append(s.pending, e)
+			select {
+			case s.wake <- struct{}{}:
+			default:
+			}
 			continue
 		}
 		select {

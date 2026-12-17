@@ -333,6 +333,61 @@ If slskdpp runs under a path behind a proxy (`web.url_base: /slskd`), set
 `url_base = /slskd` to match. `download_dir` must be slskdpp's downloads folder as soularr sees it. Files land
 in `<downloads>/<remote folder name>/<file>`, which is where soularr looks.
 
+For the standalone [Lidarr.Plugin.Slskd](https://github.com/allquiet-hub/Lidarr.Plugin.Slskd)
+plugin, use a plugin-capable Lidarr build. The following setup was tested
+with Lidarr 4.0.0.5294 and plugin 1.1.7.0.
+
+1. Add a dedicated random key to `web.integration_keys` or set
+   `SLSKDPP_INTEGRATION_KEY`. These keys allow the slskd search, download,
+   user lookup and status operations needed by integrations. They cannot
+   administer shares or rewrite configuration.
+2. In Lidarr, add Slskd as both an indexer and a download client. Use the
+   same host, port (default `5030`), URL base and key in both. Test and
+   save each connection.
+3. Mount the downloads directory in both containers at the same path or
+   configure a remote path mapping in Lidarr. Keep the library separate.
+   For cleanup after import, enable `web.remote_file_management` explicitly.
+   This allows deletion of downloads, so dedicate the folder to this service.
+4. For automatic grabs, enable Slskd in the applicable delay profile under
+   **Settings → Profiles → Delay Profiles**. Interactive searches can work
+   even when this protocol is disabled.
+5. Under **Settings → Media Management**, enable **Rename Tracks** and
+   keep the medium number in the multi-disc format, for example
+   `{Album Title}/{Medium Format} {medium:00}/{track:00} - {Track Title}`.
+   slskdpp preserves disc folders. With renaming off, Lidarr can put two
+   tracks named `01.flac` in the same library folder and skip one.
+
+**Repeat grabs after import.** Upstream plugin 1.1.7.0 reuses a download
+ID when the same album is grabbed from the same source. Lidarr can then
+clear the new files as already imported. The [companion patch](packaging/lidarr/repeat-grab.patch)
+keeps the release ID stable for search and blocklisting. It creates a new
+download ID per attempt, shared by every disc, and reuses an active attempt.
+The plugin chooses this ID before contacting slskdpp, so the fix requires
+installing the patched plugin in Lidarr.
+
+Build and test the plugin from the repository root with Docker.
+
+```sh
+docker build --output type=local,dest=build/lidarr packaging/lidarr
+```
+
+This targets Lidarr 4.0.0.5294 (.NET 10) and pins the plugin source to
+[1.1.7.0](https://github.com/allquiet-hub/Lidarr.Plugin.Slskd/commit/5bd351ec1f4c4e739ae3a7724294df2ef6e4b15d).
+Stop Lidarr, back up the original DLL outside the plugins directory, replace
+`/config/plugins/allquiet-hub/Lidarr.Plugin.Slskd/Lidarr.Plugin.Slskd.dll`
+with `build/lidarr/Lidarr.Plugin.Slskd.dll`, then start Lidarr. Adjust
+`/config` to your app data path. Plugin updates may replace this local build.
+
+slskdpp advertises slskd 0.26.0 for compatibility with the supported API
+subset. Batches can specify nested destinations. The older username-based
+enqueue endpoint returns HTTP 409 if the exact target is already taken or
+would need renaming. Move the old copy before retrying so an importer cannot
+pick up a stale file.
+
+A remote queue that stops acknowledging a request is retried after
+`transfers.queue_timeout_minutes` (default 60, set to 0 to disable).
+Position updates keep a long queue alive.
+
 For Lidarr's [Tubifarry](https://github.com/TypNull/Tubifarry) plugin, add an
 slskd download client pointing at slskdpp with an slskdpp API key. Tubifarry
 queues each album as a batch and may name the folder itself (for instance

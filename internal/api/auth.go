@@ -114,6 +114,16 @@ func (a *API) auth(next http.HandlerFunc) http.HandlerFunc {
 			}
 		}
 		if key := requestKey(r); key != "" {
+			for _, token := range a.cfg.IntegrationKeys {
+				if subtle.ConstantTimeCompare([]byte(key), []byte(strings.TrimSpace(token))) == 1 {
+					if !integrationAllowed(r) {
+						writeError(w, http.StatusForbidden, "integration key does not allow this operation")
+						return
+					}
+					next(w, withKey(r))
+					return
+				}
+			}
 			if a.keys == nil || !a.keys.check(key) {
 				writeError(w, http.StatusUnauthorized, "invalid API key")
 				return
@@ -290,4 +300,18 @@ func (l *loginLimiter) reset(ip string) {
 	l.mu.Lock()
 	delete(l.fails, ip)
 	l.mu.Unlock()
+}
+
+// Limit automation keys to the slskd operations needed by music managers.
+// File deletion remains subject to the separate remote file management switch.
+func integrationAllowed(r *http.Request) bool {
+	method, route, _ := strings.Cut(r.Pattern, " ")
+	if !strings.HasPrefix(route, "/api/v0/") {
+		return false
+	}
+	resource := strings.TrimPrefix(route, "/api/v0/")
+	if strings.HasPrefix(resource, "searches/") || resource == "searches" || strings.HasPrefix(resource, "transfers/downloads") || strings.HasPrefix(resource, "users/") || strings.HasPrefix(resource, "files/downloads/") {
+		return true
+	}
+	return method == "GET" && (resource == "application" || resource == "application/version" || resource == "options" || resource == "events" || resource == "server")
 }

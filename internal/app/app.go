@@ -47,7 +47,7 @@ type App struct {
 	wishlist  *wishlist.Manager
 	hooks     *hooks.Runner
 	respond   *Responder
-	handler   http.Handler
+	handler   *api.Handler
 
 	mu      sync.Mutex
 	stop    context.CancelFunc // ends Run
@@ -155,9 +155,9 @@ func (a *App) build() error {
 	})
 	var err error
 	a.downloads, err = transfers.New(transfers.Config{
-		DownloadDir:      cfg.Directories.Downloads,
-		IncompleteDir:    cfg.Directories.Incomplete,
-		MaxAttempts:      cfg.Transfers.MaxAttempts,
+		DownloadDir:   cfg.Directories.Downloads,
+		IncompleteDir: cfg.Directories.Incomplete,
+		QueueTimeout:  time.Duration(cfg.Transfers.QueueTimeoutMinutes) * time.Minute, MaxAttempts: cfg.Transfers.MaxAttempts,
 		MaxSources:       cfg.Transfers.MaxSources,
 		SpeedLimit:       cfg.Transfers.DownloadSpeedLimit * 1024,
 		PerDownloadLimit: cfg.Transfers.PerDownloadSpeedLimit * 1024,
@@ -238,10 +238,10 @@ func (a *App) build() error {
 		return err
 	}
 	a.handler, err = api.New(api.Config{
-		Username:       cfg.Web.Username,
-		Password:       password,
-		SessionKey:     key,
-		APIKeys:        cfg.Web.APIKeys,
+		Username:   cfg.Web.Username,
+		Password:   password,
+		SessionKey: key,
+		APIKeys:    cfg.Web.APIKeys, IntegrationKeys: cfg.Web.IntegrationKeys,
 		TrustedProxies: proxies,
 		DownloadDir:    cfg.Directories.Downloads,
 		IncompleteDir:  cfg.Directories.Incomplete,
@@ -317,6 +317,7 @@ func (a *App) Run(ctx context.Context) error {
 	defer func() {
 		cancel()
 		wg.Wait()
+		a.handler.Close()
 		a.db.Close()
 	}()
 	if a.cfg.Web.Listen != "" {
