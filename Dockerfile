@@ -11,7 +11,7 @@ ARG BINARY=source
 
 # The UI and binary are built on the build machine's platform and the
 # binary cross-compiled, so multi-platform images need no emulation.
-FROM --platform=$BUILDPLATFORM node:22-alpine AS web
+FROM --platform=$BUILDPLATFORM node:25-alpine AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
