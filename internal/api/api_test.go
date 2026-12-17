@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -245,6 +246,46 @@ func (e *env) login(t *testing.T) {
 	}
 }
 
+// tamperSignature changes a signed token's MAC, not just unused Base64 bits.
+func tamperSignature(t *testing.T, token string) string {
+	t.Helper()
+	i := strings.LastIndexByte(token, '.') + 1
+	mac, err := base64.RawURLEncoding.DecodeString(token[i:])
+	if i == 0 || err != nil || len(mac) == 0 {
+		t.Fatal("missing or malformed test signature")
+	}
+	mac[0] ^= 1
+	return token[:i] + base64.RawURLEncoding.EncodeToString(mac)
+}
+
+func TestSessionEncoding(t *testing.T) {
+	// Fixed inputs reproduce the former TestAuth failure: replacing the
+	// signature suffix "xw" with "xx" leaves the decoded MAC unchanged.
+	a := &API{
+		cfg: Config{Username: "admin", Password: "secret", SessionKey: []byte("test-key")},
+		now: func() time.Time { return time.Unix(1800000000, 0) },
+	}
+	token := a.signSession("admin", time.Unix(1800000429, 0))
+	payload, sig, _ := strings.Cut(token, ".")
+	if !strings.HasSuffix(sig, "xw") || !strings.HasSuffix(payload, "Q") {
+		t.Fatal("fixture no longer exercises alternate encodings")
+	}
+	if user, ok := a.verifySession(token); !ok || user != "admin" {
+		t.Fatal("valid session rejected")
+	}
+	for name, invalid := range map[string]string{
+		"noncanonical signature": token[:len(token)-2] + "xx",
+		"noncanonical payload":   payload[:len(payload)-1] + "R." + sig,
+		"line break":             token + "\n",
+		"changed MAC":            tamperSignature(t, token),
+		"changed expiry":         base64.RawURLEncoding.EncodeToString([]byte("admin|1800000430")) + "." + sig,
+	} {
+		if _, ok := a.verifySession(invalid); ok {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
 func TestAuth(t *testing.T) {
 	e := newEnv(t)
 	if resp, _ := e.do(t, "GET", "/api/v1/server", nil); resp.StatusCode != 401 {
@@ -268,8 +309,13 @@ func TestAuth(t *testing.T) {
 
 	// A tampered cookie is refused.
 	req, _ := http.NewRequest("GET", e.srv.URL+"/api/v1/session", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: c.Value[:len(c.Value)-2] + "xx"})
-	if resp, _ := http.DefaultClient.Do(req); resp.StatusCode != 401 {
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tamperSignature(t, c.Value)})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
 		t.Errorf("tampered cookie: %d", resp.StatusCode)
 	}
 

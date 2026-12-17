@@ -77,14 +77,18 @@ func (a *API) signingKey(purpose string) []byte {
 	return m.Sum(nil)
 }
 
+// Strict decoding rejects nonzero unused bits in the last Base64 character.
+// Even strict decoding ignores CR/LF, so reject those separately.
+var sessionEncoding = base64.RawURLEncoding.Strict()
+
 // verifySession returns the username in a valid, unexpired token.
 func (a *API) verifySession(token string) (string, bool) {
 	p64, s64, ok := strings.Cut(token, ".")
-	if !ok {
+	if !ok || strings.ContainsAny(token, "\r\n") {
 		return "", false
 	}
-	payload, err1 := base64.RawURLEncoding.DecodeString(p64)
-	sig, err2 := base64.RawURLEncoding.DecodeString(s64)
+	payload, err1 := sessionEncoding.DecodeString(p64)
+	sig, err2 := sessionEncoding.DecodeString(s64)
 	if err1 != nil || err2 != nil || !hmac.Equal(sig, a.mac(string(payload))) {
 		return "", false
 	}

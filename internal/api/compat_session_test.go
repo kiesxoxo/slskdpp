@@ -84,7 +84,7 @@ func TestV0SessionLogin(t *testing.T) {
 		}
 	}
 	// Tampered or truncated tokens do not.
-	if code, b := e.bearer(t, "GET", "/api/v0/session", tok.Token[:len(tok.Token)-2]+"xx", ""); code != 401 || !strings.Contains(string(b), "token") {
+	if code, b := e.bearer(t, "GET", "/api/v0/session", tamperSignature(t, tok.Token), ""); code != 401 || !strings.Contains(string(b), "token") {
 		t.Errorf("tampered token: %d %s", code, b)
 	}
 	forged := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(strings.Replace(string(payload), `"admin"`, `"root"`, 1))) + "." + parts[2]
