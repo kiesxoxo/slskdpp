@@ -4,6 +4,9 @@ on:
   push:
     branches: [master]
   pull_request:
+  # Refresh the full Docker layer cache outside the push/PR critical path.
+  schedule:
+    - cron: '37 2 * * 1,4'
   # The release workflow runs everything here before publishing.
   workflow_call:
 
@@ -11,18 +14,38 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Select checks
+    runs-on: ubuntu-26.04
+    outputs:
+      go: ${{ steps.select.outputs.go }}
+      app: ${{ steps.select.outputs.app }}
+      source: ${{ steps.select.outputs.source }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || (github.ref == 'refs/heads/master' && github.event.before) || '' }}
+        run: bash .github/ci-changes.sh
+      - name: Validate Dependabot YAML
+        run: ruby -ryaml -e 'YAML.safe_load_file(".github/dependabot.yml")'
+
   go:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     name: Go tests
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/go
         with:
-          go-version-file: go.mod
+          workload: race
       - name: gofmt
         run: |
           unformatted=$(gofmt -l .)
@@ -32,16 +55,18 @@ jobs:
       - run: go vet ./...
       # Also runs the fuzz seeds and testdata/fuzz inputs as plain tests;
       # the fuzzing itself is in fuzz.yml.
-      - run: go test -race ./...
+      - run: go test -race -count=1 ./...
 
   vulns:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     name: Vulnerability scan
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/go
         with:
-          go-version-file: go.mod
+          workload: govulncheck
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
       - uses: actions/setup-node@v7
@@ -52,6 +77,8 @@ jobs:
         run: npm audit --audit-level=high
 
   web:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     name: Web UI
     runs-on: ubuntu-26.04
     defaults:
@@ -75,13 +102,13 @@ jobs:
 
   build:
     name: Release build
-    needs: web
+    needs: [changes, web]
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/go
         with:
-          go-version-file: go.mod
+          workload: linux-amd64
       - uses: actions/download-artifact@v8
         with:
           name: web-dist
@@ -99,8 +126,19 @@ jobs:
         with:
           name: slskdpp-linux-amd64
           path: bin/slskdpp
+      # Regular PRs exercise the same packaging path as releases. Source
+      # builds run independently on master and for build input changes.
+      - name: Smoke test the packaged binary
+        if: needs.changes.outputs.source != 'true'
+        run: |
+          mkdir -p prebuilt/linux/amd64
+          cp bin/slskdpp prebuilt/linux/amd64/
+          docker build --build-arg BINARY=prebuilt -t slskdpp:ci .
+          .github/smoke-test.sh slskdpp:ci
 
   docker:
+    needs: changes
+    if: needs.changes.outputs.source == 'true'
     name: Docker image
     runs-on: ubuntu-26.04
     steps:
@@ -113,6 +151,6 @@ jobs:
           load: true
           tags: slskdpp:ci
           cache-from: type=gha,scope=ci-docker
-          cache-to: type=gha,scope=ci-docker,mode=max
+          cache-to: ${{ github.event_name == 'schedule' && 'type=gha,scope=ci-docker,mode=max' || '' }}
       - name: Smoke test
         run: .github/smoke-test.sh slskdpp:ci

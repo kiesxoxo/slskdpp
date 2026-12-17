@@ -5,3 +5,7 @@ web/node_modules
 web/dist
 slskdpp.yaml
 docs
+.github
+README.md
+CHANGELOG.md
+packaging
