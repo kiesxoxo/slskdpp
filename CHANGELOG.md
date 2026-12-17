@@ -11,7 +11,7 @@
 ### Changed
 
 - Update SQLite, Svelte, Vite and related web dependencies.
-- Build with Go 1.27.4 in CI, release binaries and Docker.
+- Build with Go 1.27.5 in CI, release binaries and Docker.
 
 ## [0.4.0] - 2026-12-17
 

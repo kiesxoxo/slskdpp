@@ -460,7 +460,7 @@ holds at most `max_queued_per_user` files per user and 10,000 in all.
 
 ## Building from source
 
-You need Go 1.27.4 or newer (older Go fetches it automatically) and Node.js 22.
+You need Go 1.27.5 or newer (older Go fetches it automatically) and Node.js 22.
 
 ```bash
 make build      # web UI (npm) and the static binary in bin/slskdpp
