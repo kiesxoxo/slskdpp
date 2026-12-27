@@ -98,10 +98,10 @@ services:
 
 ### Binary
 
-Download the archive for your system from the
-[releases page](https://github.com/kiesxoxo/slskdpp/releases) and unpack it. It
-holds the binary, this README, an example config and, for Linux, a systemd
-unit. Only the Linux builds have been tested so far. You can also
+Download the Linux archive for x86_64 (`amd64`) or ARM64 (`arm64`) from the
+[releases page](https://github.com/kiesxoxo/slskdpp/releases) and unpack it.
+Each archive includes the binary, this README, an example config and a systemd
+unit. You can also
 [build it yourself](#building-from-source).
 
 ```bash
@@ -460,7 +460,7 @@ holds at most `max_queued_per_user` files per user and 10,000 in all.
 
 ## Building from source
 
-You need Go 1.27.5 or newer (older Go fetches it automatically) and Node.js 22.
+You need Go 1.27.5 or newer (older Go fetches it automatically) and Node.js 26 LTS.
 
 ```bash
 make build      # web UI (npm) and the static binary in bin/slskdpp

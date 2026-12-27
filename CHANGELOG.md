@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Publish binary releases only for Linux x86_64 and ARM64.
+- Use Node.js 26 LTS for CI and Docker builds.
+
 ## [0.4.1] - 2026-12-17
 
 ### Fixed
