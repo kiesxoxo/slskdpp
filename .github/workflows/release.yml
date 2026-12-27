@@ -23,13 +23,12 @@ on:
 permissions:
   contents: read
 
-jobs:
-  ci:
-    uses: ./.github/workflows/ci.yml
+env:
+  RELEASE_BRANCH: refs/heads/release-candidates/${{ github.run_id }}
 
-  tag:
-    name: Tag
-    needs: ci
+jobs:
+  prepare:
+    name: Prepare release
     runs-on: ubuntu-slim
     permissions:
       contents: write
@@ -50,10 +49,30 @@ jobs:
             echo "::error::CHANGELOG.md has no section for $version"; exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # Keep the workflow files on a branch so GITHUB_TOKEN can tag this
+      # commit even if the source branch changes workflows during CI.
+      - name: Pin release commit
+        if: github.event_name == 'workflow_dispatch'
+        run: git push origin "$GITHUB_SHA:$RELEASE_BRANCH"
+
+  ci:
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+
+  tag:
+    name: Tag
+    needs: [prepare, ci]
+    runs-on: ubuntu-slim
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
       - name: Create the tag
         if: github.event_name == 'workflow_dispatch'
         env:
-          VERSION: ${{ steps.v.outputs.version }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then
@@ -63,6 +82,18 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$VERSION" -m "slskdpp ${VERSION#v}" "$GITHUB_SHA"
           git push origin "refs/tags/$VERSION"
+
+  cleanup:
+    name: Remove release branch
+    needs: [prepare, tag]
+    if: always() && github.event_name == 'workflow_dispatch' && needs.prepare.result == 'success'
+    runs-on: ubuntu-slim
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Delete only the branch still pointing at the selected commit
+        run: git push --force-with-lease="$RELEASE_BRANCH:$GITHUB_SHA" origin ":$RELEASE_BRANCH"
 
   binaries:
     name: Binary (linux-${{ matrix.arch }})
