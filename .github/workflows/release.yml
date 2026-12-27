@@ -65,11 +65,11 @@ jobs:
           git push origin "refs/tags/$VERSION"
 
   binaries:
-    name: Binary (${{ matrix.target }})
+    name: Binary (linux-${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
-        target: [linux-amd64, linux-arm64, darwin-amd64, darwin-arm64, windows-amd64, freebsd-amd64]
+        arch: [amd64, arm64]
     needs: tag
     runs-on: ubuntu-26.04
     env:
@@ -80,7 +80,7 @@ jobs:
           ref: ${{ needs.tag.outputs.version }}
       - uses: ./.github/actions/go
         with:
-          workload: ${{ matrix.target }}
+          workload: linux-${{ matrix.arch }}
       - name: Get the UI CI built
         uses: actions/download-artifact@v8
         with:
@@ -88,45 +88,34 @@ jobs:
           path: web/dist
       - name: Build and package binary
         env:
-          TARGET: ${{ matrix.target }}
+          GOARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           v=${VERSION#v}
           mkdir -p dist
-          IFS=- read -r os arch <<< "$TARGET"
-          name="slskdpp_${v}_${os}_${arch}"
-          mkdir -p "build/$name"
-          exe=slskdpp; [ "$os" = windows ] && exe=slskdpp.exe
-          CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+          name="slskdpp_${v}_linux_${GOARCH}"
+          mkdir -p "build/$name" "prebuilt/linux/$GOARCH"
+          CGO_ENABLED=0 GOOS=linux go build -trimpath \
             -ldflags "-s -w -X github.com/kiesxoxo/slskdpp/internal/version.Version=$VERSION" \
-            -o "build/$name/$exe" ./cmd/slskdpp
-          # The Linux binaries also go in the images, laid out by Docker platform.
-          if [ "$os" = linux ]; then
-            mkdir -p "prebuilt/$os/$arch"
-            cp "build/$name/$exe" "prebuilt/$os/$arch/"
-          fi
-          cp README.md slskdpp.example.yaml "build/$name/"
+            -o "build/$name/slskdpp" ./cmd/slskdpp
+          cp "build/$name/slskdpp" "prebuilt/linux/$GOARCH/"
+          cp README.md slskdpp.example.yaml packaging/slskdpp.service "build/$name/"
           [ -f LICENSE ] && cp LICENSE "build/$name/"
-          [ "$os" = linux ] && cp packaging/slskdpp.service "build/$name/"
-          if [ "$os" = windows ]; then
-            (cd build && zip -qr "../dist/$name.zip" "$name")
-          else
-            tar -C build -czf "dist/$name.tar.gz" "$name"
-          fi
+          tar -C build -czf "dist/$name.tar.gz" "$name"
       - name: Check the Linux binary
-        if: matrix.target == 'linux-amd64'
+        if: matrix.arch == 'amd64'
         run: |
-          tar -xzf dist/slskdpp_*_linux_amd64.tar.gz -C /tmp
-          /tmp/slskdpp_*_linux_amd64/slskdpp -version | tee /dev/stderr | grep -qF "$VERSION"
+          name="slskdpp_${VERSION#v}_linux_amd64"
+          tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/slskdpp" -version | tee /dev/stderr | grep -qF "$VERSION"
       - uses: actions/upload-artifact@v7
         with:
-          name: release-dist-${{ matrix.target }}
+          name: release-dist-linux-${{ matrix.arch }}
           path: dist
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
-        if: startsWith(matrix.target, 'linux-')
         with:
-          name: image-binaries-${{ matrix.target }}
+          name: image-binaries-linux-${{ matrix.arch }}
           path: prebuilt
           if-no-files-found: error
 
@@ -237,11 +226,11 @@ jobs:
         run: |
           set -euo pipefail
           prefix="slskdpp_${VERSION#v}"
-          for target in linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 freebsd_amd64; do
-            test -s "${prefix}_$target.tar.gz"
+          archives=("${prefix}_linux_amd64.tar.gz" "${prefix}_linux_arm64.tar.gz")
+          for archive in "${archives[@]}"; do
+            test -s "$archive"
           done
-          test -s "${prefix}_windows_amd64.zip"
-          sha256sum *.tar.gz *.zip > checksums.txt
+          sha256sum "${archives[@]}" > checksums.txt
       - name: Release notes
         run: |
           # The CHANGELOG section for this version, up to the next heading.
@@ -254,7 +243,7 @@ jobs:
           ### Install
 
           - **Docker:** \`docker pull ghcr.io/${GITHUB_REPOSITORY}:${VERSION#v}\` (or \`:${VERSION#v}-alpine\` to run hook commands)
-          - **Binary:** download the archive for your system below, check it against \`checksums.txt\`, and see the README.
+          - **Binary:** download the Linux archive for your architecture below, check it against \`checksums.txt\`, and see the README.
           NOTES
       - name: Publish the release
         env:
