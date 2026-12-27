@@ -238,13 +238,6 @@ jobs:
             /^## / { if (found) exit; if (index($0, "[" v "]")) { found = 1; next } }
             found' CHANGELOG.md > notes.md
           if [ ! -s notes.md ]; then echo "CHANGELOG.md has no section for $VERSION"; exit 1; fi
-          cat >> notes.md <<NOTES
-
-          ### Install
-
-          - **Docker:** \`docker pull ghcr.io/${GITHUB_REPOSITORY}:${VERSION#v}\` (or \`:${VERSION#v}-alpine\` to run hook commands)
-          - **Binary:** download the Linux archive for your architecture below, check it against \`checksums.txt\`, and see the README.
-          NOTES
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
