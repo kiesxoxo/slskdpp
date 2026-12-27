@@ -2,10 +2,13 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
 ### Changed
 
 - Publish binary releases only for Linux x86_64 and ARM64.
 - Use Node.js 26 LTS for CI and Docker builds.
+- Update the Web UI to TypeScript 7.1.2 and enable Svelte component type checking with the Svelte content mapper.
 
 ## [0.4.1] - 2026-12-17
 
